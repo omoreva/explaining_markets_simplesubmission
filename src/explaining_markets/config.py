@@ -9,9 +9,11 @@ Required:
 
 Optional:
   EM_API_BASE_URL    API base URL (default: production)
-  OPENAI_API_KEY     when set, predict.py makes real LLM calls; otherwise it
+  ANTHROPIC_API_KEY  when set, predict.py makes real LLM calls; otherwise it
                      falls back to a 0.5 baseline so the round-trip still works
-  OPENAI_MODEL       model name for predict.py (default: gpt-5.4-nano)
+  ANTHROPIC_MODEL    Claude model ID for predict.py (default: claude-sonnet-5-5)
+  ANTHROPIC_WORKSPACE_ID  wrkspc_... ID; needed only if ANTHROPIC_API_KEY is
+                     not scoped to a single workspace
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ import os
 from dataclasses import dataclass
 
 DEFAULT_API_BASE_URL = "https://api.explainingmarkets.ai/v1"
-DEFAULT_OPENAI_MODEL = "gpt-5.4-nano"
+DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-5-5"
 
 
 @dataclass(frozen=True)
@@ -49,5 +51,5 @@ def _require(name: str) -> str:
     return value
 
 
-def openai_model() -> str:
-    return os.environ.get("OPENAI_MODEL", DEFAULT_OPENAI_MODEL)
+def anthropic_model() -> str:
+    return os.environ.get("ANTHROPIC_MODEL", DEFAULT_ANTHROPIC_MODEL)

@@ -42,7 +42,7 @@ app = modal.App("explaining-markets-starter")
 
 image = (
     modal.Image.debian_slim()
-    .pip_install("fastapi[standard]", "httpx", "openai", "pydantic")
+    .pip_install("fastapi[standard]", "httpx", "anthropic", "pydantic")
     .add_local_python_source("explaining_markets", "predict")
 )
 
@@ -108,12 +108,13 @@ def predict_and_submit(event: dict, webhook_id: str | None = None):
     """
     from explaining_markets.client import submit_predictions
     from explaining_markets.config import Config
-    from explaining_markets.event_utils import is_test, neutral_predictions
     from predict import predict
 
     submitted = False
     try:
-        predictions = neutral_predictions(event) if is_test(event) else predict(event)
+        # TEST events run the real model too (on sample materials; see predict.py),
+        # so "Send test event" checks the Claude call as well as the submit path.
+        predictions = predict(event)
         submit_predictions(
             event_id=event["event_id"],
             predictions=predictions,
@@ -164,8 +165,9 @@ def web():
         log_deadline(event)
         # Everything slow happens after this 200 goes out. The portal's "Test
         # Webhook" button sends a synthetic TEST event; it takes the same path
-        # and submits a neutral prediction (accepted by the API, never scored)
-        # so the test exercises your full receive -> submit loop.
+        # and submits a real model prediction on sample materials (accepted by
+        # the API, never scored) so the test exercises your full receive ->
+        # predict -> submit loop.
         await predict_and_submit.spawn.aio(event, webhook_id)
         return Response(status_code=200)
 

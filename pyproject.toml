@@ -8,8 +8,8 @@ license = { text = "MIT" }
 dependencies = [
     "modal>=0.64",
     "fastapi>=0.110",
+    "anthropic>=1.0",
     "httpx>=0.27",
-    "openai>=1.40",
     "pydantic>=2.6",
     # Needed locally so `modal deploy` can read .env via Secret.from_dotenv.
     "python-dotenv>=1.0",
@@ -29,6 +29,9 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# `live` tests make real, billed API calls: skipped unless run with `-m live`.
+addopts = "-m 'not live'"
+markers = ["live: makes a real API call (needs ANTHROPIC_API_KEY; costs credits)"]
 # The package is importable via the editable install (which points at src/).
 # "." restores only the repo-root entry that the top-level entry scripts
 # (predict.py, modal_app.py) need — it does not re-expose the package from root.

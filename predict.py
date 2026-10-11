@@ -4,8 +4,8 @@
 already been verified for you. Return one prediction per focal asset. Everything
 else in this repo (webhook verification, dedupe, submission) is plumbing.
 
-The default implementation asks an OpenAI model for a calibrated percentile. If
-`OPENAI_API_KEY` is not set, it returns a 0.5 baseline so the full deploy →
+The default implementation asks a Claude model for a percentile. If
+`ANTHROPIC_API_KEY` is not set, it returns a 0.5 baseline so the full deploy →
 receive → submit round-trip still works without burning credits. Replace the body
 of `predict` with whatever strategy you like — the only contract is the return
 shape documented below.
@@ -13,17 +13,19 @@ shape documented below.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
+from datetime import datetime, timezone
 
+import anthropic
 import httpx
-from openai import OpenAI
-from pydantic import BaseModel, Field
 
-from explaining_markets.config import openai_model
+from explaining_markets.config import anthropic_model
 
-_openai: OpenAI | None = None  # lazy: importing this file must not require a key
-_openai_warned = False         # one-shot warning when no key is configured
+_anthropic: anthropic.Anthropic | None = None  # lazy: importing this file must not require a key
+_anthropic_warned = False                      # one-shot warning when no key is configured
 
 # Timeouts, sized against the 5-minute prediction window that opens when your
 # handler ACKs the webhook. Worst case is 15 + (120 x 2) + 15 = 270s, which
@@ -54,9 +56,15 @@ def predict(event: dict) -> list[dict]:
     0.50 = median, 1 = its most positive. It's a cross-sectional rank across the
     quarter's events, not a percentile within the asset's own history.
     """
-    summary = httpx.get(event["information_url"], timeout=SUMMARY_TIMEOUT_SECONDS)
-    summary.raise_for_status()
-    summary_json = summary.json()
+    if event.get("event_type") == "TEST":
+        # The portal's "Send test event" carries no materials. Run the real
+        # model on a built-in sample so the test proves the Claude call works in
+        # the deployed container. Test predictions are never scored.
+        summary_json = TEST_BUNDLE
+    else:
+        summary = httpx.get(event["information_url"], timeout=SUMMARY_TIMEOUT_SECONDS)
+        summary.raise_for_status()
+        summary_json = summary.json()
 
     # One model call per focal asset, in series — so the LLM budget below is
     # per asset, not per event. Today every event carries a single asset; if
@@ -69,6 +77,7 @@ def predict(event: dict) -> list[dict]:
                 summary=summary_json,
                 ticker=asset["identifier_value"],
                 event_type=event["event_type"],
+                event_id=event.get("event_id"),
             ),
         }
         for asset in event["focal_assets"]
@@ -99,6 +108,31 @@ OPTION_STATS_ID = "option-implied-stats"
 # you the facts or the option statistics.
 PREVIEW_MAX_CHARS = 8000
 OTHER_ITEM_MAX_CHARS = 2000
+
+# Fictional materials for TEST events (see `predict`). Not real company data.
+TEST_BUNDLE = {
+    "items": [
+        {
+            "id": FACTS_ID,
+            "kind": "facts",
+            "content": [
+                "Revenue rose 12% year over year, ahead of the company's own guidance.",
+                "EPS of $1.31 versus a consensus estimate of $1.20.",
+                "Full-year revenue guidance was raised by 3% at the midpoint.",
+                "Gross margin contracted 80 basis points on higher input costs.",
+            ],
+        },
+        {
+            "id": OPTION_STATS_ID,
+            "kind": "stats",
+            "content": {
+                "implied_earnings_volatility": {"value": 0.0847, "status": "ok"},
+                "implied_absolute_earnings_move": {"value": 0.0676, "status": "ok"},
+                "skew_25_delta": {"value": -0.0412, "status": "ok"},
+            },
+        },
+    ],
+}
 
 
 def _percent(block: object) -> str | None:
@@ -195,16 +229,24 @@ def format_materials(bundle: object) -> str:
 # ----------------------------------------------------------------------
 
 
-class Prediction(BaseModel):
-    """Structured response shape for the LLM call.
+# Structured outputs constrain the reply to this schema. The API does not
+# support numeric `minimum`/`maximum`, so the [0, 1] bound is enforced by the
+# clamp in `_parse_percentile`, not here.
+PREDICTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "predicted_percentile": {
+            "type": "number",
+            "description": "Percentile in [0, 1], with at least two decimal places.",
+        },
+    },
+    "required": ["predicted_percentile"],
+    "additionalProperties": False,
+}
 
-    The `Field(ge=0, le=1)` constraint flows through into the JSON schema OpenAI's
-    structured-outputs mode enforces during decoding, so the model is guaranteed to
-    return a percentile in [0, 1] — no manual clamping or fallback parsing needed.
-    """
-
-    predicted_percentile: float = Field(ge=0.0, le=1.0)
-
+# Bump whenever SYSTEM_PROMPT or the user prompt changes; it is logged with
+# every prediction so each one can be traced to the prompt that produced it.
+PROMPT_VERSION = "v2-claude"
 
 SYSTEM_PROMPT = """\
 You are a senior equity analyst predicting how a stock will react to an event.
@@ -215,38 +257,40 @@ abnormal return will rank across all of the quarter's event outcomes:
 The relevant return is the *unexpected*, market-adjusted return — a
 great-but-fully-priced-in beat is not a top-decile event.
 
-Calibration discipline:
-- Long-run base rates: about 25% of events land "up" (>0.75), 50% "neutral"
-  (0.25-0.75), 25% "down" (<0.25). Default toward 0.40-0.60 when signals are
-  mixed or modest.
-- Reserve values above 0.80 or below 0.20 for cases with unambiguous,
-  multi-signal evidence. Do not exceed 0.90 or fall below 0.10 without
-  overwhelming, lopsided evidence.
-- Tone alone (confident vs hedging language) should move you no more than
-  ~0.03 absent quantitative confirmation.
+Ranking discipline:
+- Your answer ranks this event against all of the quarter's events, so use the
+  full 0-1 range: an event you expect to be among the quarter's worst reactions
+  belongs near 0, one among its best near 1.
+- Avoid round or repeated values (0.50, 0.25, 0.70, ...); choose the value that
+  places this event precisely among the others.
+- Answer with at least two decimal places (for example 0.37 or 0.814).
 """
 
 
-def _ask_llm(*, summary: dict, ticker: str, event_type: str) -> float:
-    """Ask the configured model for a calibrated percentile via structured outputs.
+def _ask_llm(*, summary: dict, ticker: str, event_type: str, event_id: str | None = None) -> float:
+    """Ask the configured Claude model for a percentile via structured outputs.
 
-    Returns the model's `predicted_percentile`. Falls back to 0.5 if no
-    `OPENAI_API_KEY` is configured or the model refuses; the [0, 1] bound is
-    enforced by the JSON schema, not by us.
+    Returns the model's `predicted_percentile`, clamped to [0, 1]. Falls back to
+    0.5 if no `ANTHROPIC_API_KEY` is configured, the API call fails after the
+    SDK's retry, the model refuses, or the reply holds no usable number.
     """
-    global _openai, _openai_warned
-    if not os.environ.get("OPENAI_API_KEY"):
-        if not _openai_warned:
+    global _anthropic, _anthropic_warned
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        if not _anthropic_warned:
             print(
-                "[WARN] OPENAI_API_KEY not set — submitting 0.5 placeholder. "
+                "[WARN] ANTHROPIC_API_KEY not set — submitting 0.5 placeholder. "
                 "Set the key (or edit predict.py) for real predictions."
             )
-            _openai_warned = True
+            _anthropic_warned = True
         return 0.5
-    if _openai is None:
-        # picks up OPENAI_API_KEY from env
-        _openai = OpenAI(
-            timeout=LLM_TIMEOUT_SECONDS, max_retries=LLM_MAX_RETRIES
+    if _anthropic is None:
+        # picks up ANTHROPIC_API_KEY from env. A key that isn't scoped to one
+        # workspace must name its workspace on every request.
+        workspace_id = os.environ.get("ANTHROPIC_WORKSPACE_ID")
+        _anthropic = anthropic.Anthropic(
+            timeout=LLM_TIMEOUT_SECONDS,
+            max_retries=LLM_MAX_RETRIES,
+            default_headers={"anthropic-workspace-id": workspace_id} if workspace_id else None,
         )
 
     materials = format_materials(summary)
@@ -268,15 +312,74 @@ def _ask_llm(*, summary: dict, ticker: str, event_type: str) -> float:
         f"Predict the next-day unexpected-return percentile for {ticker}."
     )
 
-    resp = _openai.chat.completions.parse(
-        model=openai_model(),
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-        response_format=Prediction,
+    model = anthropic_model()
+    request_id = None
+    try:
+        # No tools, no web access: the event bundle is the only information the
+        # model sees (competition rules, section 4).
+        resp = _anthropic.messages.create(
+            model=model,
+            max_tokens=16000,
+            system=SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": user_prompt}],
+            output_config={"format": {"type": "json_schema", "schema": PREDICTION_SCHEMA}},
+        )
+        request_id = resp._request_id
+        percentile = _parse_percentile(resp)
+        outcome = "ok" if percentile is not None else f"unusable:{resp.stop_reason}"
+    except anthropic.APIStatusError as exc:
+        request_id = exc.request_id
+        percentile, outcome = None, f"api_error:{exc.status_code}"
+        # The API's own error text (never contains the key) says what to fix.
+        error = exc.body.get("error", {}) if isinstance(exc.body, dict) else {}
+        print(f"[WARN] Anthropic API error {exc.status_code}: {error.get('message', exc.message)}")
+    except anthropic.APIError as exc:  # connection errors and timeouts
+        percentile, outcome = None, f"api_error:{type(exc).__name__}"
+
+    if percentile is None:
+        print(f"[WARN] no usable prediction for {ticker} ({outcome}) — submitting 0.5")
+        percentile = 0.5
+
+    _audit(
+        event_id=event_id,
+        ticker=ticker,
+        model=model,
+        user_prompt=user_prompt,
+        percentile=percentile,
+        outcome=outcome,
+        request_id=request_id,
     )
-    parsed = resp.choices[0].message.parsed
-    if parsed is None:
-        return 0.5  # model refused; competition expects a number
-    return parsed.predicted_percentile
+    return percentile
+
+
+def _parse_percentile(resp) -> float | None:
+    """The reply's percentile clamped to [0, 1], or None if there isn't one.
+
+    Structured outputs guarantee the schema only on a normal finish; a refusal
+    or a `max_tokens` cut can leave anything in the text, so those are rejected.
+    """
+    if resp.stop_reason != "end_turn":
+        return None
+    text = next((b.text for b in resp.content if b.type == "text"), None)
+    try:
+        value = json.loads(text)["predicted_percentile"]
+    except (TypeError, ValueError, KeyError):
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        return None
+    return min(1.0, max(0.0, float(value)))
+
+
+def _audit(*, event_id, ticker, model, user_prompt, percentile, outcome, request_id) -> None:
+    """One JSON line per prediction on stdout (Modal keeps it in the app logs)."""
+    print("[AUDIT] " + json.dumps({
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "event_id": event_id,
+        "ticker": ticker,
+        "model": model,
+        "prompt_version": PROMPT_VERSION,
+        "prompt_sha256": hashlib.sha256(user_prompt.encode("utf-8")).hexdigest(),
+        "predicted_percentile": percentile,
+        "outcome": outcome,
+        "request_id": request_id,
+    }))

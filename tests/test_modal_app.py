@@ -169,6 +169,7 @@ def test_worker_submits_and_marks_done(monkeypatch) -> None:
     marks the claim done; a raising submit releases it instead."""
     monkeypatch.setenv("EM_API_KEY", "test-key")
     monkeypatch.setenv("EM_WEBHOOK_SECRET", SECRET)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)  # stay offline: 0.5 baseline
     fake = FakeDict()
     monkeypatch.setattr(modal_app, "seen_webhooks", fake)
 

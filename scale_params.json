@@ -1,0 +1,88 @@
+{
+  "quarter": "2026Q3",
+  "move_stat": "implied_absolute_earnings_move",
+  "reference_move": 0.08825088932806324,
+  "n_covered_events": 1012,
+  "bootstrap": {
+    "draws": 5000,
+    "seed": 20261012,
+    "unit": "event",
+    "pivot_and_reference": "fixed at full-sample values"
+  },
+  "signals": {
+    "gemini": {
+      "pivot": 0.6289397794741307,
+      "n": 2275,
+      "n_covered": 1001,
+      "delta_r2_p0": 0.08978997148724356,
+      "delta_r2_p05": 0.09178547817130951,
+      "p_hat": 0.45,
+      "delta_r2_p_hat": 0.0918172658069953,
+      "p_hat_ci90": [
+        0.1,
+        0.7
+      ],
+      "gain_05_vs_0_ci90": [
+        -0.000692533116936754,
+        0.004756570528388385
+      ],
+      "gain_hat_vs_05_ci90": [
+        -0.00020270607681223407,
+        0.00026269038429355823
+      ],
+      "oos": [
+        {
+          "p_hat_train": 0.45,
+          "test_at_p_hat": 0.1374394632963884,
+          "test_at_0": 0.1397111284939307,
+          "test_at_05": 0.13695489218805307
+        },
+        {
+          "p_hat_train": -0.0,
+          "test_at_p_hat": 0.04051411099880818,
+          "test_at_0": 0.04051411099880818,
+          "test_at_05": 0.043916534403713806
+        }
+      ],
+      "recommended_power": 0.5,
+      "reason": "the data cannot distinguish p-hat from the default 0.5"
+    },
+    "gpt5nano": {
+      "pivot": 0.7130863674851821,
+      "n": 2275,
+      "n_covered": 1001,
+      "delta_r2_p0": 0.055700221364626226,
+      "delta_r2_p05": 0.05517641515280934,
+      "p_hat": 0.15,
+      "delta_r2_p_hat": 0.05592042244250724,
+      "p_hat_ci90": [
+        -0.1,
+        0.5
+      ],
+      "gain_05_vs_0_ci90": [
+        -0.0028353474768902207,
+        0.0020168457281595107
+      ],
+      "gain_hat_vs_05_ci90": [
+        -0.0009565515036145388,
+        0.002297490328957778
+      ],
+      "oos": [
+        {
+          "p_hat_train": 0.3,
+          "test_at_p_hat": 0.08592180022903938,
+          "test_at_0": 0.08870195951637867,
+          "test_at_05": 0.08423588882312665
+        },
+        {
+          "p_hat_train": -0.1,
+          "test_at_p_hat": 0.021249696849100094,
+          "test_at_0": 0.021742020074515825,
+          "test_at_05": 0.022791283499146997
+        }
+      ],
+      "recommended_power": 0.0,
+      "reason": "p=0.5 is not shown better than p=0 and p-hat is not clearly positive"
+    }
+  }
+}

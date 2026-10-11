@@ -94,7 +94,7 @@ cp .env.example .env
 
 That's the whole secret setup — Modal reads `.env` automatically at deploy time, so
 there's no command to run. (`.env` is gitignored; never commit it. Add
-`OPENAI_API_KEY` here too if you want real LLM predictions instead of the baseline.)
+`ANTHROPIC_API_KEY` here too if you want real LLM predictions instead of the baseline.)
 
 ### 4. Deploy
 
@@ -116,8 +116,9 @@ and click **Save webhook URL**. As soon as credentials and a URL are both set,
 
 The last item, **Verify your endpoint works**, is optional but strongly
 recommended. Click **Send test event** to send a synthetic delivery. Your
-handler verifies it, sees `event_type == "TEST"`, submits a neutral 0.5
-prediction back (test predictions are never scored), and ACKs with 200; the
+handler verifies it, sees `event_type == "TEST"`, asks Claude for a prediction on
+built-in sample materials and submits it (test predictions are never scored; each
+test costs one API call), and ACKs with 200; the
 checklist confirms your endpoint responded and your prediction came back. If
 nothing appears right away, check the **Health** tab for rolling delivery
 counters.
@@ -139,8 +140,8 @@ asset's next-day abnormal (market-adjusted) return will rank across **all of the
 quarter's event outcomes**: 0 = the quarter's most negative reaction, 0.50 =
 median, 1 = its most positive. It's a cross-sectional rank across the quarter's
 events, *not* a percentile within the asset's own history. The default
-implementation asks an OpenAI model for a calibrated percentile; with no
-`OPENAI_API_KEY` set it returns `0.5` so the round-trip works before you plug in
+implementation asks a Claude model for a percentile; with no
+`ANTHROPIC_API_KEY` set it returns `0.5` so the round-trip works before you plug in
 your real model.
 
 Re-deploy after editing:
