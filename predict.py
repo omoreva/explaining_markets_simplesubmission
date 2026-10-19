@@ -246,7 +246,7 @@ PREDICTION_SCHEMA = {
 
 # Bump whenever SYSTEM_PROMPT or the user prompt changes; it is logged with
 # every prediction so each one can be traced to the prompt that produced it.
-PROMPT_VERSION = "v2-claude"
+PROMPT_VERSION = "v3-option-preview"
 
 SYSTEM_PROMPT = """\
 You are a senior equity analyst predicting how a stock will react to an event.
@@ -256,6 +256,18 @@ abnormal return will rank across all of the quarter's event outcomes:
 0 = the quarter's most negative reaction, 0.50 = median, 1 = its most positive.
 The relevant return is the *unexpected*, market-adjusted return — a
 great-but-fully-priced-in beat is not a top-decile event.
+
+Using option-market data:
+- The implied absolute move is the market's best estimate of how much the stock
+  will move on this earnings release. Use it as your yardstick: a result that
+  surprises by MORE than the implied move deserves an extreme percentile (near 0
+  or 1); a result within the implied move is partly priced in and stays closer
+  to 0.50.
+- The 25-delta skew tells you where the smart money leans. Negative skew means
+  the options market prices more downside risk (puts are richer); positive skew
+  means more upside expectation. Use this as a tiebreaker: if results are
+  ambiguous, lean in the direction the skew points away from (contrarian signal
+  — negative skew + solid results = the market was too worried = upside).
 
 Ranking discipline:
 - Your answer ranks this event against all of the quarter's events, so use the
@@ -302,13 +314,18 @@ def _ask_llm(*, summary: dict, ticker: str, event_type: str, event_id: str | Non
     user_prompt = (
         f"Event type: {event_type}\n"
         f"Ticker: {ticker}\n\n"
-        f"Event materials:\n{materials}\n\n"
-        "Weigh, in roughly this order:\n"
-        "  1. Quantitative surprise vs expectations — revenue, EPS, segment metrics.\n"
-        "  2. Guidance / outlook — raises, holds, cuts vs the prior trajectory.\n"
-        "  3. Strategic shifts — product launches, M&A, capital allocation, leadership.\n"
-        "  4. Tone and confidence in management commentary (small weight).\n"
-        "  5. Risks called out — regulatory, supply chain, demand, competition.\n\n"
+        f"{materials}\n\n"
+        "ANALYSIS FRAMEWORK:\n"
+        "Compare the actual earnings results against the preview's expectations:\n"
+        "1. Identify the key quantitative benchmarks from the preview (consensus EPS,\n"
+        "   revenue estimates, guidance ranges, bull/base/bear scenario thresholds).\n"
+        "2. For each benchmark, determine if the actual result was a strong beat, beat,\n"
+        "   inline, miss, or strong miss.\n"
+        "3. Assess guidance changes vs the prior trajectory.\n"
+        "4. Note any qualitative surprises NOT anticipated by the preview.\n"
+        "5. The stock's next-day reaction is driven by the GAP between what was expected\n"
+        "   (the preview) and what was delivered (the facts). A strong result that was\n"
+        "   already expected moves the stock less than a modest result that was unexpected.\n\n"
         f"Predict the next-day unexpected-return percentile for {ticker}."
     )
 
