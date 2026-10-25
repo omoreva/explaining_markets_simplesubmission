@@ -4,11 +4,10 @@
 already been verified for you. Return one prediction per focal asset. Everything
 else in this repo (webhook verification, dedupe, submission) is plumbing.
 
-The default implementation asks a Claude model for a percentile. If
-`ANTHROPIC_API_KEY` is not set, it returns a 0.5 baseline so the full deploy →
-receive → submit round-trip still works without burning credits. Replace the body
-of `predict` with whatever strategy you like — the only contract is the return
-shape documented below.
+Pipeline: Claude LLM prediction → Ridge post-processing with structured features
+(preview scenarios, option-implied stats, pre-event stock returns, prior-quarter
+CAR1). The Ridge model is trained on Q3 2026 archive data and loaded from
+`analysis/out/ridge_model.json`.
 """
 
 from __future__ import annotations
@@ -17,99 +16,326 @@ import hashlib
 import json
 import math
 import os
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import anthropic
 import httpx
 
 from explaining_markets.config import anthropic_model
 
-_anthropic: anthropic.Anthropic | None = None  # lazy: importing this file must not require a key
-_anthropic_warned = False                      # one-shot warning when no key is configured
+_anthropic: anthropic.Anthropic | None = None
+_anthropic_warned = False
 
-# Timeouts, sized against the 5-minute prediction window that opens when your
-# handler ACKs the webhook. Worst case is 15 + (120 x 2) + 15 = 270s, which
-# fits with ~30s to spare. Nothing upstream retries a failed prediction — once
-# the delivery is ACKed the platform considers it done — so the one retry here
-# is the only one you get. Raising either value can push you past the deadline.
 SUMMARY_TIMEOUT_SECONDS = 15.0
 LLM_TIMEOUT_SECONDS = 120.0
 LLM_MAX_RETRIES = 1
 
+# Ridge model weights, loaded once
+_MODEL: dict | None = None
+_MODEL_PATH_LOCAL = Path(__file__).resolve().parent / "analysis" / "out" / "ridge_model.json"
+_MODEL_PATH_MODAL = Path("/root/analysis/out/ridge_model.json")
 
-def predict(event: dict) -> list[dict]:
-    """Return predictions for one Explaining Markets event.
 
-    `event` is the verified webhook payload. Useful fields:
-      event["event_type"]          e.g. "EARNINGS_RELEASE"
-      event["focal_assets"]        list of {"identifier_type", "identifier_value"}
-      event["information_url"]     short-lived signed URL to the event's materials
-                                   (a JSON bundle of items; see `format_materials`)
-      event["prediction_deadline"] ISO timestamp; submit before this fires
+def _load_model() -> dict:
+    global _MODEL
+    if _MODEL is None:
+        path = _MODEL_PATH_LOCAL if _MODEL_PATH_LOCAL.exists() else _MODEL_PATH_MODAL
+        with open(path) as f:
+            _MODEL = json.load(f)
+    return _MODEL
 
-    Required return: a list of dicts, one per focal asset:
-      [{"identifier_value": "AAPL", "predicted_percentile": 0.71}, ...]
 
-    `predicted_percentile` is a float in [0, 1] — where you predict the asset's
-    next-day abnormal (market-adjusted) return will rank across all of the
-    quarter's event outcomes: 0 = the quarter's most negative reaction,
-    0.50 = median, 1 = its most positive. It's a cross-sectional rank across the
-    quarter's events, not a percentile within the asset's own history.
-    """
-    if event.get("event_type") == "TEST":
-        # The portal's "Send test event" carries no materials. Run the real
-        # model on a built-in sample so the test proves the Claude call works in
-        # the deployed container. Test predictions are never scored.
-        summary_json = TEST_BUNDLE
-    else:
-        summary = httpx.get(event["information_url"], timeout=SUMMARY_TIMEOUT_SECONDS)
-        summary.raise_for_status()
-        summary_json = summary.json()
+# ---------------------------------------------------------------------------
+# Feature extraction (mirrors analysis/car1_model.py, adapted for real-time)
+# ---------------------------------------------------------------------------
 
-    # One model call per focal asset, in series — so the LLM budget below is
-    # per asset, not per event. Today every event carries a single asset; if
-    # that changes and you need several, run them concurrently rather than
-    # raising the timeout.
-    return [
-        {
-            "identifier_value": asset["identifier_value"],
-            "predicted_percentile": _ask_llm(
-                summary=summary_json,
-                ticker=asset["identifier_value"],
-                event_type=event["event_type"],
-                event_id=event.get("event_id"),
-            ),
-        }
-        for asset in event["focal_assets"]
+_SIGN = r"[+\-−–—]"
+
+
+def _parse_scenarios(preview: str) -> list[dict] | None:
+    scenarios = []
+    for line in preview.split("\n"):
+        label_m = re.search(
+            r"\*{0,2}\s*(bull|base|bear)\s*\*{0,2}\s*\(?~?(\d{1,3})\s*%\)?",
+            line, re.IGNORECASE,
+        )
+        if not label_m:
+            continue
+        label = label_m.group(1).lower()
+        prob = float(label_m.group(2)) / 100.0
+        after_label = line[label_m.end():]
+        pcts = list(re.finditer(rf"({_SIGN})\s*(\d+(?:\.\d+)?)\s*%", after_label))
+        reaction = None
+        if pcts:
+            if len(pcts) >= 2:
+                gap = after_label[pcts[-2].end():pcts[-1].start()]
+                if "to" in gap.lower():
+                    vals = []
+                    for m in pcts[-2:]:
+                        v = float(m.group(2)) / 100.0
+                        if m.group(1) != "+":
+                            v = -v
+                        vals.append(v)
+                    reaction = sum(vals) / 2.0
+            if reaction is None:
+                last = pcts[-1]
+                v = float(last.group(2)) / 100.0
+                if last.group(1) != "+":
+                    v = -v
+                reaction = v
+        scenarios.append({"scenario": label, "probability": prob, "reaction": reaction})
+    return scenarios if scenarios else None
+
+
+def _get_stat(stats: dict | None, key: str) -> float | None:
+    if not isinstance(stats, dict):
+        return None
+    block = stats.get(key)
+    if isinstance(block, dict) and block.get("status") == "ok" and block.get("value") is not None:
+        v = block["value"]
+        if isinstance(v, (int, float)) and math.isfinite(v):
+            return float(v)
+    return None
+
+
+def _parse_52wk_range(text: str) -> tuple[float, float] | None:
+    clean = re.sub(r"\*+", "", text)
+    for ch in "–—‑‒―":
+        clean = clean.replace(ch, "-")
+    m = re.search(
+        r"52.w(?:ee)?k\s+range[:\s]*(?:of\s+)?"
+        r"\$?([\d,]+\.?\d*)\s*-+\s*\$?([\d,]+\.?\d*)",
+        clean, re.IGNORECASE,
+    )
+    if not m:
+        m = re.search(
+            r"52.w(?:ee)?k\s+range\s*\|\s*\$?([\d,]+\.?\d*)\s*-+\s*\$?([\d,]+\.?\d*)",
+            clean, re.IGNORECASE,
+        )
+    if m:
+        lo = float(m.group(1).replace(",", ""))
+        hi = float(m.group(2).replace(",", ""))
+        if hi > lo > 0:
+            return lo, hi
+    return None
+
+
+def _parse_stock_price(text: str) -> float | None:
+    clean = re.sub(r"\*+", "", text)
+    for ch in "–—‑‒―":
+        clean = clean.replace(ch, "-")
+    patterns = [
+        r"(?:Last|closing|current|recent)\s+price[:\s]*~?\$?([\d,]+\.?\d+)",
+        r"\bPrice(?:/valuation)?[:\s]+\$?([\d,]+\.?\d+)",
+        r"\bStock[:\s]+\$?([\d,]+\.?\d+)\s+close",
+        r"close[ds]?\s+at\s+\$?([\d,]+\.?\d+)",
+        r"\$([\d,]+\.?\d+)\s+(?:at\s+(?:the\s+)?)?close",
+        r"(?:trading|priced|trades?)\s+at\s+\$?([\d,]+\.?\d+)",
+        r"close\s*\([^)]+\)[:\s]+\$?([\d,]+\.?\d+)",
+        r"close\)[:\s]+\$?([\d,]+\.?\d+)",
+        r"\$([\d,]+\.?\d+)\s*\(close",
+        r"\bsetup\b[^.]*?close[^.]*?\$([\d,]+\.?\d+)",
     ]
+    for pat in patterns:
+        m = re.search(pat, clean, re.IGNORECASE)
+        if m:
+            price = float(m.group(1).replace(",", ""))
+            if 0.5 < price < 5000:
+                return price
+    return None
 
 
-# ----------------------------------------------------------------------
-# Reading the event's materials.
-#
-# The document behind `information_url` is a bundle: a list of `items`, each
-# with an `id`, a `kind`, and a `content` whose JSON type follows the kind.
-# Today an earnings event can carry three:
-#
-#   earnings-call-facts   kind "facts"  a list of strings     always present
-#   earnings-preview      kind "text"   one markdown string   may be absent
-#   option-implied-stats  kind "stats"  an OBJECT of numbers  may be absent
-#
-# Select items by `id`, never by position, and expect kinds you have not seen:
-# new ones can be added at any time.
-# ----------------------------------------------------------------------
+def _parse_ytd_return(text: str) -> float | None:
+    clean = re.sub(r"\*+", "", text)
+    m = re.search(r"([+-]?\d+\.?\d*)\s*%\s*YTD", clean, re.IGNORECASE)
+    if not m:
+        m = re.search(r"YTD[:\s]+([+-]?\d+\.?\d*)\s*%", clean, re.IGNORECASE)
+    if m:
+        return float(m.group(1))
+    return None
+
+
+def _fetch_pre_event_returns(ticker: str, cutoff_date) -> dict[str, float | None]:
+    """Fetch ret_1d and ret_5d from yfinance, using data up to cutoff_date."""
+    try:
+        import yfinance as yf
+    except ImportError:
+        return {"ret_1d": None, "ret_5d": None}
+
+    try:
+        start = cutoff_date - timedelta(days=20)
+        t = yf.Ticker(ticker)
+        hist = t.history(start=str(start), end=str(cutoff_date + timedelta(days=1)),
+                         auto_adjust=True)
+        if hist.empty:
+            return {"ret_1d": None, "ret_5d": None}
+
+        closes = hist["Close"].dropna()
+        before = closes[closes.index.date <= cutoff_date]
+        if len(before) < 2:
+            return {"ret_1d": None, "ret_5d": None}
+
+        pre_close = before.iloc[-1]
+        ret_1d = (pre_close - before.iloc[-2]) / before.iloc[-2] if len(before) >= 2 else None
+        ret_5d = (pre_close - before.iloc[-6]) / before.iloc[-6] if len(before) >= 6 else None
+        return {"ret_1d": ret_1d, "ret_5d": ret_5d}
+    except Exception as e:
+        print(f"[WARN] yfinance fetch failed for {ticker}: {e}")
+        return {"ret_1d": None, "ret_5d": None}
+
+
+def _extract_features(bundle: dict, ticker: str, event_datetime_str: str | None) -> dict:
+    """Extract structured features from the event bundle for Ridge post-processing."""
+    items = bundle.get("items", [])
+    by_id = {i.get("id"): i for i in items if isinstance(i, dict)}
+
+    # Option-implied stats
+    stats = (by_id.get("option-implied-stats") or {}).get("content")
+    implied_move = _get_stat(stats, "implied_absolute_earnings_move")
+    implied_vol = _get_stat(stats, "implied_earnings_volatility")
+    skew = _get_stat(stats, "skew_25_delta")
+
+    # Preview / scenario features
+    preview_raw = (by_id.get("earnings-preview") or {}).get("content", "")
+    preview_text = preview_raw if isinstance(preview_raw, str) else ""
+    has_preview = len(preview_text) > 100
+
+    scenarios = _parse_scenarios(preview_text) if has_preview else None
+    preview_sentiment = 0
+    bull_prob = bear_prob = None
+    bull_reaction = bear_reaction = None
+    expected_reaction = None
+    preview_mixed = 0
+
+    if scenarios:
+        by_label = {}
+        for s in scenarios:
+            by_label[s["scenario"]] = s["probability"]
+        bull = by_label.get("bull", 0)
+        bear = by_label.get("bear", 0)
+        if bull > bear + 0.1:
+            preview_sentiment = 1
+        elif bear > bull + 0.1:
+            preview_sentiment = -1
+
+        weighted_sum = 0.0
+        weight_total = 0.0
+        for s in scenarios:
+            if s["scenario"] == "bull":
+                bull_prob = s["probability"]
+                if s["reaction"] is not None:
+                    bull_reaction = s["reaction"]
+            elif s["scenario"] == "bear":
+                bear_prob = s["probability"]
+                if s["reaction"] is not None:
+                    bear_reaction = s["reaction"]
+            if s["reaction"] is not None:
+                weighted_sum += s["probability"] * s["reaction"]
+                weight_total += s["probability"]
+        if weight_total > 0:
+            expected_reaction = weighted_sum / weight_total
+        if bull_prob is not None and bear_prob is not None:
+            preview_mixed = int(abs(bull_prob - bear_prob) < 0.01)
+
+    reaction_asymmetry = None
+    if bull_reaction is not None and bear_reaction is not None:
+        reaction_asymmetry = abs(bull_reaction) - abs(bear_reaction)
+
+    # Pre-event return proxies from preview text
+    price_in_52wk = None
+    near_52wk_high = None
+    ytd_return = None
+    if has_preview:
+        range_52wk = _parse_52wk_range(preview_text)
+        stock_price = _parse_stock_price(preview_text)
+        ytd_return = _parse_ytd_return(preview_text)
+
+        if range_52wk and stock_price:
+            lo, hi = range_52wk
+            if hi > lo and lo <= stock_price <= hi * 1.1:
+                price_in_52wk = (stock_price - lo) / (hi - lo)
+            near_52wk_high = int(stock_price >= hi * 0.9)
+
+    # Pre-event stock returns from yfinance
+    ret_1d = None
+    ret_5d = None
+    if event_datetime_str:
+        try:
+            event_dt = datetime.fromisoformat(event_datetime_str.replace("Z", "+00:00"))
+            cutoff_date = (event_dt - timedelta(hours=4)).date()
+            returns = _fetch_pre_event_returns(ticker, cutoff_date)
+            ret_1d = returns["ret_1d"]
+            ret_5d = returns["ret_5d"]
+        except Exception as e:
+            print(f"[WARN] pre-event return extraction failed: {e}")
+
+    # Prior-quarter CAR1
+    model = _load_model()
+    prev_car1 = model.get("prev_car1", {})
+    # prev_car1_q2 slot = most recent prior quarter (Q3 for Q4 deployment)
+    prev_car1_q2 = prev_car1.get("2026Q3", {}).get(ticker)
+    # prev_car1_q1 slot = two quarters back (Q2 for Q4 deployment)
+    prev_car1_q1 = prev_car1.get("2026Q2", {}).get(ticker)
+
+    return {
+        "has_preview": int(has_preview),
+        "preview_sentiment": preview_sentiment,
+        "preview_bull_prob": bull_prob,
+        "preview_bear_prob": bear_prob,
+        "preview_bull_reaction": bull_reaction,
+        "preview_bear_reaction": bear_reaction,
+        "preview_expected_reaction": expected_reaction,
+        "preview_mixed": preview_mixed,
+        "reaction_asymmetry": reaction_asymmetry,
+        "implied_move": implied_move,
+        "implied_vol": implied_vol,
+        "implied_move_pct": None,  # needs cross-sectional ranking; use median
+        "skew_25d": skew,
+        "skew_bearish": int(skew < 0) if skew is not None else None,
+        "surprise_pct": None,  # not available at prediction time
+        "surprise_vs_implied": None,  # not available at prediction time
+        "price_in_52wk": price_in_52wk,
+        "near_52wk_high": near_52wk_high,
+        "ytd_return": ytd_return,
+        "ret_1d": ret_1d,
+        "ret_5d": ret_5d,
+        "prev_car1_q2": prev_car1_q2,
+        "prev_car1_q1": prev_car1_q1,
+    }
+
+
+def _postprocess(llm_pred: float, features: dict) -> float:
+    """Apply Ridge post-processing to the LLM prediction."""
+    model = _load_model()
+    feat_names = model["features"]
+    coefs = model["coefficients"]
+    medians = model["medians"]
+    intercept = model["intercept"]
+
+    features["deepseek_pred"] = llm_pred
+
+    result = intercept
+    for feat in feat_names:
+        raw = features.get(feat)
+        val = float(raw) if raw is not None and math.isfinite(float(raw)) else medians.get(feat, 0.0)
+        result += coefs[feat] * val
+
+    return min(1.0, max(0.0, result))
+
+
+# ---------------------------------------------------------------------------
+# Event materials formatting (unchanged)
+# ---------------------------------------------------------------------------
 
 FACTS_ID = "earnings-call-facts"
 PREVIEW_ID = "earnings-preview"
 OPTION_STATS_ID = "option-implied-stats"
 
-# The preview is by far the largest item (often ~8,000 characters). It is the
-# only one that gets cut, and it goes LAST in the prompt so a cut never costs
-# you the facts or the option statistics.
 PREVIEW_MAX_CHARS = 8000
 OTHER_ITEM_MAX_CHARS = 2000
 
-# Fictional materials for TEST events (see `predict`). Not real company data.
 TEST_BUNDLE = {
     "items": [
         {
@@ -136,7 +362,6 @@ TEST_BUNDLE = {
 
 
 def _percent(block: object) -> str | None:
-    """A `{value, status}` statistic as a percentage, or None if unavailable."""
     if not isinstance(block, dict) or block.get("status") != "ok":
         return None
     value = block.get("value")
@@ -175,12 +400,6 @@ def _format_option_stats(stats: dict) -> str | None:
 
 
 def format_materials(bundle: object) -> str:
-    """Turn the event's bundle into the text the model reads.
-
-    Each item gets its own labelled section. Items are found by `id`, so the
-    order they arrive in does not matter, and an item this code has never heard
-    of is included if it is text and skipped otherwise, never an error.
-    """
     if not isinstance(bundle, dict):
         return ""
     raw_items = bundle.get("items")
@@ -223,15 +442,10 @@ def format_materials(bundle: object) -> str:
     return "\n\n".join(sections)
 
 
-# ----------------------------------------------------------------------
-# Default strategy: a single calibrated LLM call per asset.
-# Swap this out, or rewrite `predict` entirely, to enter your own model.
-# ----------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# LLM call
+# ---------------------------------------------------------------------------
 
-
-# Structured outputs constrain the reply to this schema. The API does not
-# support numeric `minimum`/`maximum`, so the [0, 1] bound is enforced by the
-# clamp in `_parse_percentile`, not here.
 PREDICTION_SCHEMA = {
     "type": "object",
     "properties": {
@@ -244,9 +458,7 @@ PREDICTION_SCHEMA = {
     "additionalProperties": False,
 }
 
-# Bump whenever SYSTEM_PROMPT or the user prompt changes; it is logged with
-# every prediction so each one can be traced to the prompt that produced it.
-PROMPT_VERSION = "v3-option-preview"
+PROMPT_VERSION = "v4-ridge-postprocess"
 
 SYSTEM_PROMPT = """\
 You are a senior equity analyst predicting how a stock will react to an event.
@@ -280,12 +492,6 @@ Ranking discipline:
 
 
 def _ask_llm(*, summary: dict, ticker: str, event_type: str, event_id: str | None = None) -> float:
-    """Ask the configured Claude model for a percentile via structured outputs.
-
-    Returns the model's `predicted_percentile`, clamped to [0, 1]. Falls back to
-    0.5 if no `ANTHROPIC_API_KEY` is configured, the API call fails after the
-    SDK's retry, the model refuses, or the reply holds no usable number.
-    """
     global _anthropic, _anthropic_warned
     if not os.environ.get("ANTHROPIC_API_KEY"):
         if not _anthropic_warned:
@@ -296,8 +502,6 @@ def _ask_llm(*, summary: dict, ticker: str, event_type: str, event_id: str | Non
             _anthropic_warned = True
         return 0.5
     if _anthropic is None:
-        # picks up ANTHROPIC_API_KEY from env. A key that isn't scoped to one
-        # workspace must name its workspace on every request.
         workspace_id = os.environ.get("ANTHROPIC_WORKSPACE_ID")
         _anthropic = anthropic.Anthropic(
             timeout=LLM_TIMEOUT_SECONDS,
@@ -307,8 +511,6 @@ def _ask_llm(*, summary: dict, ticker: str, event_type: str, event_id: str | Non
 
     materials = format_materials(summary)
     if not materials:
-        # Not a bundle this code recognises. Show the model what arrived rather
-        # than nothing.
         materials = json.dumps(summary)[:PREVIEW_MAX_CHARS]
 
     user_prompt = (
@@ -332,8 +534,6 @@ def _ask_llm(*, summary: dict, ticker: str, event_type: str, event_id: str | Non
     model = anthropic_model()
     request_id = None
     try:
-        # No tools, no web access: the event bundle is the only information the
-        # model sees (competition rules, section 4).
         resp = _anthropic.messages.create(
             model=model,
             max_tokens=16000,
@@ -347,10 +547,9 @@ def _ask_llm(*, summary: dict, ticker: str, event_type: str, event_id: str | Non
     except anthropic.APIStatusError as exc:
         request_id = exc.request_id
         percentile, outcome = None, f"api_error:{exc.status_code}"
-        # The API's own error text (never contains the key) says what to fix.
         error = exc.body.get("error", {}) if isinstance(exc.body, dict) else {}
         print(f"[WARN] Anthropic API error {exc.status_code}: {error.get('message', exc.message)}")
-    except anthropic.APIError as exc:  # connection errors and timeouts
+    except anthropic.APIError as exc:
         percentile, outcome = None, f"api_error:{type(exc).__name__}"
 
     if percentile is None:
@@ -370,11 +569,6 @@ def _ask_llm(*, summary: dict, ticker: str, event_type: str, event_id: str | Non
 
 
 def _parse_percentile(resp) -> float | None:
-    """The reply's percentile clamped to [0, 1], or None if there isn't one.
-
-    Structured outputs guarantee the schema only on a normal finish; a refusal
-    or a `max_tokens` cut can leave anything in the text, so those are rejected.
-    """
     if resp.stop_reason != "end_turn":
         return None
     text = next((b.text for b in resp.content if b.type == "text"), None)
@@ -388,7 +582,6 @@ def _parse_percentile(resp) -> float | None:
 
 
 def _audit(*, event_id, ticker, model, user_prompt, percentile, outcome, request_id) -> None:
-    """One JSON line per prediction on stdout (Modal keeps it in the app logs)."""
     print("[AUDIT] " + json.dumps({
         "ts": datetime.now(timezone.utc).isoformat(),
         "event_id": event_id,
@@ -400,3 +593,53 @@ def _audit(*, event_id, ticker, model, user_prompt, percentile, outcome, request
         "outcome": outcome,
         "request_id": request_id,
     }))
+
+
+# ---------------------------------------------------------------------------
+# Main entry point
+# ---------------------------------------------------------------------------
+
+def predict(event: dict) -> list[dict]:
+    """Return predictions for one Explaining Markets event.
+
+    Pipeline:
+    1. Fetch event materials from information_url
+    2. Extract structured features (preview, options, returns, prior CAR1)
+    3. Get LLM prediction from Claude
+    4. Post-process with Ridge model (LLM pred + features → adjusted pred)
+    """
+    if event.get("event_type") == "TEST":
+        summary_json = TEST_BUNDLE
+    else:
+        summary = httpx.get(event["information_url"], timeout=SUMMARY_TIMEOUT_SECONDS)
+        summary.raise_for_status()
+        summary_json = summary.json()
+
+    event_datetime_str = event.get("event_datetime")
+
+    results = []
+    for asset in event["focal_assets"]:
+        ticker = asset["identifier_value"]
+
+        features = _extract_features(summary_json, ticker, event_datetime_str)
+
+        llm_pred = _ask_llm(
+            summary=summary_json,
+            ticker=ticker,
+            event_type=event["event_type"],
+            event_id=event.get("event_id"),
+        )
+
+        final_pred = _postprocess(llm_pred, features)
+
+        print(
+            f"[POST] {ticker}: llm={llm_pred:.3f} → ridge={final_pred:.3f} "
+            f"(ret_1d={features.get('ret_1d')}, prev_q3={features.get('prev_car1_q2')})"
+        )
+
+        results.append({
+            "identifier_value": ticker,
+            "predicted_percentile": final_pred,
+        })
+
+    return results
